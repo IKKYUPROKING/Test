@@ -1,0 +1,229 @@
+-- TEST_KEYLESS_LOADER (converted from RYO)
+local startupEnv = getgenv and getgenv() or _G
+local LP = game:GetService("Players").LocalPlayer
+while not LP do
+	task.wait()
+	LP = game:GetService("Players").LocalPlayer
+end
+
+local started = os.clock()
+while game.GameId == 0 and os.clock() - started < 15 do
+	task.wait(0.1)
+end
+
+local ROUTES = {
+	["10701622575"] = {
+		scriptId = "882bd67d0d2e369d14ddf4f4c84892ab",
+		startupKey = "__TestAnimePackStartup",
+		readyAttr = "TestAnimePackReady",
+		name = "Steal an Anime Pack",
+	},
+	["7703614594"] = {
+		scriptId = "8d11fac52ad6ac04965c6428a481f7e8",
+		startupKey = "__TestGtdStartup",
+		readyAttr = "TestGTDReady",
+		name = "Garden Tower Defense",
+	},
+	["10762636904"] = {
+		scriptId = "87382963cda940061b4c45950491a70d",
+		startupKey = "__TestCtdStartup",
+		readyAttr = "TestCTDReady",
+		name = "Cameraman Tower Defense",
+	},
+	["3183403065"] = {
+		scriptId = "4bc3dc92851c70348a963d6154fde5ed",
+		name = "Anime Adventures",
+	},
+	["4778845442"] = {
+		scriptId = "7bc0ff71c90839b081be90ae739ed862",
+		startupKey = "__TestTtdStartup",
+		readyAttr = "TestTTDReady",
+		name = "Toilet Tower Defense",
+	},
+}
+
+local function notify(message)
+	warn("[Test Hub] " .. tostring(message))
+	pcall(function()
+		game:GetService("StarterGui"):SetCore("SendNotification", {
+			Title = "Test Hub",
+			Text = tostring(message),
+			Duration = 10,
+		})
+	end)
+end
+
+local route = ROUTES[tostring(game.GameId)]
+if not route then
+	notify("This game is not supported by Test Hub.")
+	return
+end
+
+if type(loadstring) ~= "function" then
+	notify("This executor cannot load Test Hub (loadstring is unavailable).")
+	return
+end
+
+-- Reopen existing ready GUI in the same server if available
+local current = route.startupKey and startupEnv[route.startupKey]
+if type(current) == "table" and current.job == game.JobId and current.status == "ready" and type(current.reopen) == "function" then
+	local valid = pcall(function()
+		assert(current.gui and current.gui.Parent and (not route.readyAttr or current.gui:GetAttribute(route.readyAttr)))
+	end)
+	if valid then
+		local ok, shown = pcall(current.reopen)
+		if ok and shown ~= false then
+			return
+		end
+	end
+end
+
+-- Prevent duplicate concurrent loads
+local previous = startupEnv.__TestHubLoad
+if type(previous) == "table" and previous.job == game.JobId and previous.game == game.GameId and previous.status == "loading" then
+	local age = os.clock() - (previous.progressAt or previous.at or 0)
+	if age >= 0 and age < 45 then
+		notify("Already loading: " .. tostring(previous.stage))
+		return
+	end
+end
+
+local loadState = {
+	job = game.JobId,
+	game = game.GameId,
+	status = "loading",
+	stage = "downloading loader",
+	at = os.clock(),
+	progressAt = os.clock(),
+	build = "test-keyless",
+}
+startupEnv.__TestHubLoad = loadState
+
+local function active()
+	return startupEnv.__TestHubLoad == loadState
+end
+
+local function usable(body)
+	return type(body) == "string" and #body > 0 and not body:match("^%s*<")
+end
+
+local function compile(body)
+	if not usable(body) then
+		return nil
+	end
+	if body:sub(1, 3) == "\239\187\191" then
+		body = body:sub(4)
+	end
+	local ok, fn = pcall(loadstring, body)
+	if ok and type(fn) == "function" then
+		return fn
+	end
+	return nil
+end
+
+local function httpGet(url)
+	local req = (syn and syn.request) or http_request or request or (http and http.request) or (fluxus and fluxus.request)
+	local result, closed = nil, false
+	local workers, finished = 0, 0
+	local startedAt = os.clock()
+
+	local function launch(kind)
+		workers += 1
+		task.spawn(function()
+			local ok, body
+			if kind == "HttpGet" then
+				ok, body = pcall(function()
+					return game:HttpGet(url)
+				end)
+			else
+				local response
+				ok, response = pcall(req, { Url = url, Method = "GET", Timeout = 8 })
+				if ok and type(response) == "table" then
+					local code = tonumber(response.StatusCode or response.Status)
+					if not code or (code >= 200 and code < 300) then
+						body = response.Body
+					end
+				end
+			end
+			finished += 1
+			if not closed and active() and not result and ok and usable(body) then
+				result = body
+				loadState.transport = kind
+			end
+		end)
+	end
+
+	launch("HttpGet")
+	local fallbackLaunched = false
+	repeat
+		if not active() then
+			closed = true
+			return nil
+		end
+		local elapsed = os.clock() - startedAt
+		if not result and not fallbackLaunched and type(req) == "function" and (elapsed >= 0.25 or finished == workers) then
+			fallbackLaunched = true
+			launch("request")
+		end
+		if result or finished == workers or elapsed >= 8 then
+			break
+		end
+		loadState.progressAt = os.clock()
+		task.wait(0.025)
+	until false
+
+	closed = true
+	return result
+end
+
+-- Clear any leftover key globals
+script_key = nil
+pcall(function()
+	if getgenv then
+		getgenv().script_key = nil
+	end
+end)
+pcall(function()
+	_G.script_key = nil
+end)
+
+local url = "https://api.luarmor.net/files/v4/loaders/" .. route.scriptId .. ".lua"
+local chunk
+
+for attempt = 1, 2 do
+	if not active() then
+		return
+	end
+	loadState.attempt = attempt
+	loadState.progressAt = os.clock()
+	local body = httpGet(url)
+	chunk = compile(body)
+	if chunk then
+		break
+	end
+	if attempt < 2 then
+		task.wait(0.25)
+	end
+end
+
+if not active() then
+	return
+end
+
+if not chunk then
+	loadState.status = "failed"
+	loadState.stage = "download unavailable"
+	notify("Test Hub loader is unavailable. Please try again.")
+	return
+end
+
+loadState.stage = "starting script"
+loadState.progressAt = os.clock()
+
+local ok, err = pcall(chunk)
+loadState.status = ok and "returned" or "failed"
+loadState.stage = ok and "script returned" or "script error"
+
+if not ok then
+	notify("Test Hub could not start: " .. tostring(err):sub(1, 160))
+end
